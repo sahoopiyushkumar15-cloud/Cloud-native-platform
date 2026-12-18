@@ -1,0 +1,111 @@
+name: Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-build:
+    name: Frontend Vite Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Note: `npm run lint` currently fails on pre-existing prototype files in src/.
+      # Add `npm run lint` here once Frontend cleans up existing ESLint errors.
+      - name: Build frontend bundle
+        run: npm run build
+
+  docker-and-k8s-static:
+    name: Docker Compose, Scripts & K8s Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check bash script syntax
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' script; do
+            echo "Checking $script"
+            bash -n "$script"
+          done < <(find docker -type f -name '*.sh' -print0)
+
+      - name: Check PowerShell acceptance script syntax
+        run: |
+          pwsh -NoProfile -Command '
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              "docker/scripts/run-acceptance-tests.ps1", [ref]$null, [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+            Write-Host "PowerShell syntax OK"
+          '
+
+      - name: Validate Docker Compose configurations
+        run: |
+          docker compose -f docker/docker-compose.yml config --quiet
+          docker compose -f docker/docker-compose.yml --profile gui config --quiet
+
+      - name: Validate Kustomize compatibility manifests
+        run: |
+          kubectl kustomize docs/architecture/k8s-validation >/dev/null
+
+  ros-dev-image-smoke:
+    name: ROS 2 Base Image Build & Hardening Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build scalable-ros/ros2-dev:humble-m1
+        uses: docker/build-push-action@v6
+        with:
+          context: ./docker/ros-dev
+          file: ./docker/ros-dev/Dockerfile
+          load: true
+          push: false
+          tags: scalable-ros/ros2-dev:humble-m1
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify ROS 2 environment under M4 container hardening
+        run: |
+          set -euo pipefail
+          COMMON_ARGS=(
+            --rm
+            --read-only
+            --cap-drop=ALL
+            --security-opt no-new-privileges:true
+            --tmpfs /home/ros/ros2_ws:rw,nosuid,nodev,uid=1000,gid=1000,mode=0755,size=64m
+            --tmpfs /tmp:rw,nosuid,nodev,exec,mode=1777,size=256m
+            --tmpfs /home/ros/.ros:rw,nosuid,nodev,uid=1000,gid=1000,mode=0755,size=128m
+            --tmpfs /home/ros/.cache:rw,nosuid,nodev,uid=1000,gid=1000,mode=0755,size=64m
+          )
+          docker run "${COMMON_ARGS[@]}" scalable-ros/ros2-dev:humble-m1 /usr/local/bin/ros-healthcheck.sh
+          docker run "${COMMON_ARGS[@]}" scalable-ros/ros2-dev:humble-m1 /usr/local/bin/verify-ros-env.sh
